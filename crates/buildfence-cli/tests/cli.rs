@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use buildfence_core::Digest;
 use tempfile::TempDir;
@@ -166,6 +169,14 @@ fn snapshot_lifecycle() {
     assert_eq!(again["snapshot"], id.as_str());
     assert_eq!(again["new_objects"], 0);
     assert_eq!(again["manifest_newly_stored"], false);
+    // The first capture waited for the just-written sources to age past the racy window;
+    // nothing has changed since, so this one needs a single round.
+    assert_eq!(again["capture"]["rounds"], 1);
+    let human = project.run(&["snapshot", "create"]).success().stdout();
+    assert!(
+        human.contains("capture: consistent after 1 round (0 re-read"),
+        "{human}"
+    );
 
     let list = project.run(&["snapshot", "list"]).success().stdout();
     assert!(list.starts_with(&id), "{list}");
@@ -248,6 +259,30 @@ fn missing_source_fails_and_records_nothing() {
     assert!(err.contains("source src/main.c does not exist"), "{err}");
     let err = project.run(&["snapshot", "create"]).fails_with(1).stderr();
     assert!(err.contains("source src/main.c does not exist"), "{err}");
+    assert_eq!(project.run(&["snapshot", "list"]).success().stdout(), "");
+}
+
+#[test]
+fn sources_that_keep_changing_fail_with_exit_code_4_and_record_nothing() {
+    let project = Project::new(CONFIG);
+    let path = project.path("src/main.c");
+    let stop = AtomicBool::new(false);
+    let run = thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                fs::write(&path, format!("int main(void) {{ return {n}; }}\n")).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let run = project.run(&["snapshot", "create"]);
+        stop.store(true, Ordering::Relaxed);
+        run
+    });
+    let err = run.fails_with(4).stderr();
+    assert!(err.contains("sources kept changing"), "{err}");
+    assert!(err.contains("src/main.c"), "{err}");
     assert_eq!(project.run(&["snapshot", "list"]).success().stdout(), "");
 }
 

@@ -4,16 +4,17 @@
 //! every declared source first (so a missing or invalid source fails before anything is written),
 //! then streams each file into the object store and finally publishes the manifest.
 //!
-//! **Milestone 1 limitation:** files are read one at a time with no coordination with writers.
-//! A snapshot taken while sources are being modified may mix contents from different moments.
-//! See the crate documentation and `PLAN.md` (phase 1) for the planned fix.
+//! Sources are captured with [`crate::capture`], so a snapshot is point-in-time consistent even
+//! while sources are being modified, or creation fails with [`SnapshotError::Unstable`].
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::capture::{CaptureOptions, CaptureStats, capture_sources};
 use crate::config::ProjectConfig;
 use crate::digest::{Digest, SnapshotId};
+use crate::fs::{OsFs, SourceFs};
 use crate::manifest::{ManifestError, SnapshotManifest, SourceEntry};
 use crate::path::SourcePath;
 use crate::scanner::{ScanError, SourceRoot};
@@ -31,6 +32,18 @@ pub enum SnapshotError {
     /// The manifest could not be built.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    /// Sources kept changing: no point-in-time consistent capture was possible.
+    #[error(
+        "sources kept changing during capture ({rounds} attempts): {}; retry once writers are \
+         done",
+        list_paths(paths)
+    )]
+    Unstable {
+        /// Sources that were still changing in the last attempt, sorted.
+        paths: Vec<SourcePath>,
+        /// Attempts made.
+        rounds: u32,
+    },
     /// A stored manifest matches its id but is not a valid canonical manifest.
     #[error("stored snapshot {id} is invalid: {source}")]
     InvalidStoredManifest {
@@ -48,9 +61,18 @@ impl SnapshotError {
         match self {
             Self::Store(e) => e.is_integrity_failure(),
             Self::InvalidStoredManifest { .. } => true,
-            Self::Scan(_) | Self::Manifest(_) => false,
+            Self::Scan(_) | Self::Manifest(_) | Self::Unstable { .. } => false,
         }
     }
+}
+
+fn list_paths(paths: &[SourcePath]) -> String {
+    const SHOWN: usize = 5;
+    let mut text: Vec<String> = paths.iter().take(SHOWN).map(ToString::to_string).collect();
+    if paths.len() > SHOWN {
+        text.push(format!("and {} more", paths.len() - SHOWN));
+    }
+    text.join(", ")
 }
 
 /// A newly created (or re-created) snapshot.
@@ -64,42 +86,42 @@ pub struct CreatedSnapshot {
     pub new_objects: usize,
     /// `false` if an identical manifest was already stored.
     pub manifest_newly_stored: bool,
+    /// How the capture went (rounds, retries, waits).
+    pub capture: CaptureStats,
 }
 
-/// Captures the declared sources of a project into the store and records a manifest.
+/// Captures the declared sources of a project into the store and records a manifest, using the
+/// real filesystem and default [`CaptureOptions`].
 pub fn create_snapshot(
     config: &ProjectConfig,
     root: &SourceRoot,
     store: &ObjectStore,
 ) -> Result<CreatedSnapshot, SnapshotError> {
-    // Resolve everything up front: a missing or invalid source must fail before any write.
-    let resolved = root.resolve_all(config.sources())?;
+    create_snapshot_with(config, root, store, &OsFs, &CaptureOptions::default())
+}
 
-    let mut entries = Vec::with_capacity(resolved.len());
-    let mut new_objects = 0;
-    for (path, location) in resolved {
-        let outcome = store.ingest_file(&location).map_err(|e| match e {
-            StoreError::ReadSource { source, .. } => SnapshotError::Scan(ScanError::Io {
-                path: path.clone(),
-                source,
-            }),
-            other => SnapshotError::Store(other),
-        })?;
-        new_objects += usize::from(outcome.newly_stored);
-        entries.push(SourceEntry {
-            path: path.clone(),
-            digest: outcome.digest,
-            size: outcome.size,
-        });
-    }
-
-    let manifest = SnapshotManifest::new(config.name(), entries, config.targets().to_vec())?;
+/// Like [`create_snapshot`], on any [`SourceFs`] and with explicit capture options.
+///
+/// Every source is resolved first, so a missing or invalid source fails before anything is
+/// written. The manifest is only recorded after a consistent capture.
+pub fn create_snapshot_with(
+    config: &ProjectConfig,
+    root: &SourceRoot,
+    store: &ObjectStore,
+    fs: &dyn SourceFs,
+    options: &CaptureOptions,
+) -> Result<CreatedSnapshot, SnapshotError> {
+    root.resolve_all_with(fs, config.sources())?;
+    let capture = capture_sources(fs, root, config.sources(), store, options)?;
+    let manifest =
+        SnapshotManifest::new(config.name(), capture.entries, config.targets().to_vec())?;
     let (id, manifest_newly_stored) = store.put_snapshot(&manifest.to_canonical_bytes())?;
     Ok(CreatedSnapshot {
         id,
         manifest,
-        new_objects,
+        new_objects: capture.new_objects,
         manifest_newly_stored,
+        capture: capture.stats,
     })
 }
 

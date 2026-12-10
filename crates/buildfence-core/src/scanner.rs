@@ -3,9 +3,9 @@
 //! A source is accepted only if it is a regular file, is not itself a symlink, and resolves to a
 //! location inside the project root (a symlinked parent directory must not lead outside it).
 //!
-//! These checks and the subsequent read are separate filesystem operations, so a file that is
-//! replaced in between is not detected. Milestone 1 makes no guarantee about sources that change
-//! while they are being scanned; see the crate documentation.
+//! Resolution goes through the [`SourceFs`] seam so that snapshot capture ([`crate::capture`])
+//! can run it against a test filesystem. [`scan_sources`] itself reads files with no consistency
+//! checks: it is a quick fingerprint listing. Use a snapshot for a point-in-time capture.
 
 use std::fs::File;
 use std::io;
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::digest::Digest;
+use crate::fs::{FileKind, FileStat, OsFs, SourceFs};
 use crate::path::SourcePath;
 
 /// Error resolving or reading a declared source.
@@ -59,15 +60,19 @@ pub struct SourceRoot {
 }
 
 impl SourceRoot {
-    /// Resolves `root` to its canonical location.
+    /// Resolves `root` to its canonical location on the real filesystem.
     pub fn new(root: &Path) -> Result<Self, ScanError> {
-        let canonical = root
-            .canonicalize()
-            .map_err(|source| ScanError::InvalidRoot {
-                root: root.to_path_buf(),
-                source,
-            })?;
-        if !canonical.is_dir() {
+        Self::new_with(&OsFs, root)
+    }
+
+    /// Resolves `root` to its canonical location on `fs`.
+    pub fn new_with(fs: &dyn SourceFs, root: &Path) -> Result<Self, ScanError> {
+        let invalid = |source| ScanError::InvalidRoot {
+            root: root.to_path_buf(),
+            source,
+        };
+        let canonical = fs.canonicalize(root).map_err(invalid)?;
+        if fs.lstat(&canonical).map_err(invalid)?.kind != FileKind::Dir {
             return Err(ScanError::RootNotDirectory(root.to_path_buf()));
         }
         Ok(Self { canonical })
@@ -78,11 +83,27 @@ impl SourceRoot {
         &self.canonical
     }
 
+    /// The path through which `path` is reached: below the root, possibly via symlinked
+    /// directories. Validation checks this path, so that retargeting such a directory counts as
+    /// a change.
+    pub fn logical_path(&self, path: &SourcePath) -> PathBuf {
+        path.to_native(&self.canonical)
+    }
+
     /// Resolves a source to an absolute path, checking that it is a regular, non-symlink file
     /// inside the root.
     pub fn resolve(&self, path: &SourcePath) -> Result<PathBuf, ScanError> {
-        let native = path.to_native(&self.canonical);
-        let metadata = std::fs::symlink_metadata(&native).map_err(|e| match e.kind() {
+        self.resolve_with(&OsFs, path).map(|(location, _)| location)
+    }
+
+    /// Like [`SourceRoot::resolve`] on `fs`; also returns the status seen at the logical path.
+    pub fn resolve_with(
+        &self,
+        fs: &dyn SourceFs,
+        path: &SourcePath,
+    ) -> Result<(PathBuf, FileStat), ScanError> {
+        let native = self.logical_path(path);
+        let stat = fs.lstat(&native).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
                 ScanError::Missing(path.clone())
             }
@@ -91,21 +112,27 @@ impl SourceRoot {
                 source: e,
             },
         })?;
-        if metadata.file_type().is_symlink() {
-            return Err(ScanError::Symlink(path.clone()));
-        }
-        if !metadata.is_file() {
-            return Err(ScanError::NotARegularFile(path.clone()));
+        match stat.kind {
+            FileKind::File => {}
+            FileKind::Symlink => return Err(ScanError::Symlink(path.clone())),
+            FileKind::Dir | FileKind::Other => {
+                return Err(ScanError::NotARegularFile(path.clone()));
+            }
         }
         // Intermediate components may be symlinks; make sure they do not lead outside the root.
-        let resolved = native.canonicalize().map_err(|source| ScanError::Io {
-            path: path.clone(),
-            source,
+        let resolved = fs.canonicalize(&native).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                ScanError::Missing(path.clone())
+            }
+            _ => ScanError::Io {
+                path: path.clone(),
+                source: e,
+            },
         })?;
         if !resolved.starts_with(&self.canonical) {
             return Err(ScanError::EscapesRoot(path.clone()));
         }
-        Ok(resolved)
+        Ok((resolved, stat))
     }
 
     /// Resolves every source, failing on the first problem in sorted path order.
@@ -115,13 +142,35 @@ impl SourceRoot {
         &self,
         paths: impl IntoIterator<Item = &'a SourcePath>,
     ) -> Result<Vec<(&'a SourcePath, PathBuf)>, ScanError> {
+        self.resolve_all_with(&OsFs, paths)
+    }
+
+    /// Like [`SourceRoot::resolve_all`] on `fs`.
+    pub fn resolve_all_with<'a>(
+        &self,
+        fs: &dyn SourceFs,
+        paths: impl IntoIterator<Item = &'a SourcePath>,
+    ) -> Result<Vec<(&'a SourcePath, PathBuf)>, ScanError> {
         let mut sorted: Vec<&SourcePath> = paths.into_iter().collect();
         sorted.sort();
         sorted.dedup();
         sorted
             .into_iter()
-            .map(|p| self.resolve(p).map(|abs| (p, abs)))
+            .map(|p| self.resolve_with(fs, p).map(|(abs, _)| (p, abs)))
             .collect()
+    }
+}
+
+impl ScanError {
+    /// Whether the error describes the shape of the tree (a source missing, replaced by a
+    /// symlink or directory, or leading outside the root) rather than a failure to read it.
+    /// During capture such errors can be transient (an editor saving by delete-and-recreate)
+    /// and are retried before being reported.
+    pub fn is_structural(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing(_) | Self::NotARegularFile(_) | Self::Symlink(_) | Self::EscapesRoot(_)
+        )
     }
 }
 

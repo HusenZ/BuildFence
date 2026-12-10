@@ -1,7 +1,8 @@
-//! `buildfence` command-line interface (milestone 1).
+//! `buildfence` command-line interface.
 //!
 //! Exit codes: 0 success, 1 error (invalid config, missing source, I/O failure, ...),
-//! 2 usage error, 3 integrity failure (stored data does not match its hash, or is missing).
+//! 2 usage error, 3 integrity failure (stored data does not match its hash, or is missing),
+//! 4 sources kept changing during `snapshot create` (retrying later may succeed).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,11 +22,12 @@ use serde_json::json;
 
 const EXIT_ERROR: u8 = 1;
 const EXIT_INTEGRITY: u8 = 3;
+const EXIT_UNSTABLE: u8 = 4;
 
 /// BuildFence: content-addressed source snapshots and dependency graphs.
 ///
-/// Milestone 1: snapshots are deterministic and the store detects corruption, but a snapshot is
-/// NOT atomic if source files change while it is being created.
+/// Snapshots are deterministic and point-in-time consistent, even while sources change; the
+/// store detects corruption.
 #[derive(Parser)]
 #[command(name = "buildfence", version)]
 struct Cli {
@@ -55,7 +57,8 @@ struct Cli {
 enum Command {
     /// Validate the config and check that every declared source exists.
     Check,
-    /// Print the SHA-256 of every declared source, in `sha256sum` format.
+    /// Print the SHA-256 of every declared source, in `sha256sum` format (no consistency
+    /// checks; use `snapshot create` for a consistent capture).
     Scan {
         /// Print JSON instead.
         #[arg(long)]
@@ -76,8 +79,10 @@ enum Command {
 enum SnapshotCommand {
     /// Copy the declared sources into the store and record a manifest.
     #[command(
-        after_help = "Milestone 1 limitation: sources are read one at a time. If they change \
-                      while this runs, the snapshot may mix old and new contents."
+        after_help = "The capture is point-in-time consistent: files that change while it runs \
+                      are re-read, and files saved in the last few milliseconds are read once \
+                      their timestamps can be trusted. If sources keep changing, it gives up \
+                      with exit code 4 instead of recording a mixed snapshot."
     )]
     Create {
         /// Print JSON instead.
@@ -146,6 +151,8 @@ fn main() -> ExitCode {
             eprintln!("error: {error:#}");
             if is_integrity_error(&error) {
                 ExitCode::from(EXIT_INTEGRITY)
+            } else if is_unstable_error(&error) {
+                ExitCode::from(EXIT_UNSTABLE)
             } else {
                 ExitCode::from(EXIT_ERROR)
             }
@@ -165,6 +172,15 @@ fn is_integrity_error(error: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<SnapshotError>()
                 .is_some_and(SnapshotError::is_integrity_failure)
+    })
+}
+
+fn is_unstable_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<SnapshotError>(),
+            Some(SnapshotError::Unstable { .. })
+        )
     })
 }
 
@@ -265,6 +281,13 @@ fn snapshot_create(cli: &Cli, as_json: bool) -> Result<Status> {
             "total_bytes": manifest.total_size(),
             "new_objects": created.new_objects,
             "manifest_newly_stored": created.manifest_newly_stored,
+            "capture": {
+                "rounds": created.capture.rounds,
+                "changed": created.capture.changed,
+                "racy": created.capture.racy,
+                "transient": created.capture.transient,
+                "waited_ms": created.capture.waited.as_millis(),
+            },
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -277,6 +300,16 @@ fn snapshot_create(cli: &Cli, as_json: bool) -> Result<Status> {
             created.new_objects
         );
         println!("  targets: {}", manifest.targets().len());
+        let c = &created.capture;
+        println!(
+            "  capture: consistent after {} round{} ({} re-read, {} deferred as just modified, \
+             waited {} ms)",
+            c.rounds,
+            if c.rounds == 1 { "" } else { "s" },
+            c.changed + c.transient,
+            c.racy,
+            c.waited.as_millis()
+        );
         if !created.manifest_newly_stored {
             println!("  (an identical snapshot was already stored)");
         }

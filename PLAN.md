@@ -15,8 +15,8 @@ React + TypeScript for a later local UI. Everything runs locally: no Docker, no 
 | Phase | Title | Status |
 |---|---|---|
 | 0 | Foundation: config, scanner, CAS, manifest, graph, CLI | **Done** (milestone 1) |
-| 1 | Consistent snapshots under concurrent modification | Next |
-| 2 | Build actions and sequential execution from snapshots | Planned |
+| 1 | Consistent snapshots under concurrent modification | **Done** |
+| 2 | Build actions and sequential execution from snapshots | Next |
 | 3 | Content-addressed artifact cache | Planned |
 | 4 | Incremental dependency invalidation | Planned |
 | 5 | Concurrent build scheduling | Planned |
@@ -57,10 +57,13 @@ Config loader, canonical source paths, SHA-256 scanner, content-addressed store,
 snapshot manifest, dependency graph, CLI. Establishes I1, I2, I3. See README for details and
 HANDOFF for the verified results.
 
-Explicitly **not** guaranteed: I4. Sources are read sequentially with no coordination with
-writers.
+Explicitly **not** guaranteed here: I4 (sources were read sequentially with no coordination with
+writers). Phase 1 added it.
 
 ## Phase 1 — Consistent snapshots under concurrent modification
+
+**Status: done.** The design below is the plan as written before the phase; "As built" at the end
+of this section records what was implemented, where it differs, and what was deferred.
 
 **Goal:** establish I4 — or fail explicitly. A snapshot either captures a state of the declared
 sources that existed at one instant, or `snapshot create` fails with "sources unstable" after a
@@ -113,6 +116,43 @@ write between any two operations, making every interleaving deterministic and re
 **Out of scope:** build execution, multiple concurrent snapshotting processes coordinating with
 each other (they are already safe at the store level).
 
+### As built
+
+Code: [`fs.rs`](crates/buildfence-core/src/fs.rs) (the `SourceFs` seam, `FileStat`, `OsFs`),
+[`capture.rs`](crates/buildfence-core/src/capture.rs) (algorithm, correctness argument and
+assumptions), `ObjectStore::stage` / `commit` in `store.rs`, `create_snapshot_with` and
+`SnapshotError::Unstable { paths, rounds }` in `snapshot.rs`, exit code 4 in the CLI.
+
+Implemented as planned: before/after stat comparison per file (step 1), the validation pass
+(step 2), bounded retries ending in `Unstable` (step 3), the `SourceFs` seam with a scripted
+in-memory implementation, and every acceptance test listed above.
+
+Differences from the plan, and why:
+
+- **Racy timestamps are deferred, not re-hashed (step 4).** A file whose change time is within the
+  racy window of now is not read at all until it is older than the window. After that, any write
+  gets a later, different timestamp, so plain stat comparison is sound for the whole capture.
+  Re-hashing during validation would still leave a gap (a same-tick rewrite after the re-hash).
+  Cost: a file saved in the last 50 ms (2.1 s on whole-second filesystems) delays the snapshot by
+  up to that long.
+- **`ctime`, not `mtime`.** Programs can set `mtime` (`touch -d`, `cp -p`, archive extraction) but
+  not `ctime`, and every write updates `ctime`. `mtime` is still part of the compared status.
+- **No `O_NOFOLLOW` (step 5).** The standard library exposes no portable flag. Instead the opened
+  file's `fstat` must equal the path's `lstat` (same device, inode, size, times and mode), so a
+  symlink or another file swapped in between is detected and never read. Validation goes through
+  the logical path, so retargeting a symlinked directory mid-capture is also detected.
+- **Torn reads never reach the store.** Contents are staged and published only after the
+  post-read check passes, so a torn read is discarded, not just left unreferenced.
+
+Deferred: copy-on-write clones and the quiescence window (step 6) and filesystem watchers
+(step 7). None is needed for I4; they reduce retries or narrow the "half-saved edit" window, and
+can be added behind settings when there is a measured need (phase 9 benchmarks).
+
+Measured on macOS/APFS (2000 writes gave 2000 distinct change times, finest step about 18 µs):
+in the stress tests, every snapshot taken while a writer rewrote the sources was a real on-disk
+state (433 snapshots in a 10 s run), while the milestone 1 algorithm run alongside produced states
+that never existed in 174 of 872 captures.
+
 ## Phase 2 — Build actions and sequential execution from snapshots
 
 **Goal:** targets become executable, and builds read only from snapshots (I5).
@@ -141,8 +181,8 @@ identical action keys; failing command → failed build with no outputs recorded
 - Cache hits re-verify objects (I1); a damaged entry is a miss plus a reported corruption, never
   a silently used artifact. Failed actions are never cached.
 - Garbage collection: mark from retained snapshots and build records, sweep unreferenced
-  objects; safe against concurrent writers (grace period / generation marking); also cleans
-  stale `tmp/` files.
+  objects (including objects from phase 1 reads that were later found stale); safe against
+  concurrent writers (grace period / generation marking); also cleans stale `tmp/` files.
 - Store repair command: replace a corrupted object when a good copy of the same content is
   available.
 
@@ -274,10 +314,11 @@ a local backend with an example project.
 
 ## Open questions
 
-1. **Inputs:** keep explicit source lists only, or add globs (which need a consistent directory
-   listing — part of phase 1's problem)?
+1. **Inputs:** keep explicit source lists only, or add globs? Globs need a consistent directory
+   listing; phase 1's validation pass would have to extend to listings (re-list and compare).
+   Phase 1 kept explicit lists.
 2. **File modes:** should snapshots record the executable bit (it matters for build scripts)?
 3. **Snapshot source:** working tree only, or also capture from a git tree/index?
 4. **Platforms:** macOS + Linux as first-class targets; Windows later or never?
-5. **Phase order:** this plan puts snapshot consistency first because every later guarantee
-   depends on it. Confirm before phase 1 starts.
+5. ~~**Phase order:**~~ Resolved: snapshot consistency went first (phase 1 started on
+   2026-12-10).

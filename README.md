@@ -4,17 +4,21 @@ BuildFence is an incremental build engine written in Rust, built around one prob
 **a build must never combine outputs produced from inconsistent source versions**, even when
 source files change while the build is running.
 
-This repository is at **milestone 1: the foundation.** It can capture a project's declared sources
-into a content-addressed store, record a deterministic snapshot manifest, validate the target
-dependency graph, and detect corruption in stored data. It does not build anything yet.
+Phases 0 and 1 of the [plan](PLAN.md) are complete. BuildFence captures a project's declared
+sources into a content-addressed store and records a deterministic snapshot manifest. **Every
+snapshot is a state that existed on disk at one instant, even while files are being edited.** If
+sources keep changing, `snapshot create` fails with exit code 4 instead of recording a mix. It also
+validates the target dependency graph and detects corruption in stored data. It does not build
+anything yet.
 
-> [!WARNING]
-> **Milestone 1 does not guarantee atomic snapshots under concurrent source modification.**
-> Sources are read one at a time with no coordination with writers. If files change while
-> `buildfence snapshot create` runs, the snapshot may combine contents from different moments, and
-> a file rewritten while it is being read may be captured in a state that never existed on disk.
-> Nothing in this milestone detects that. Fixing it is [phase 1](PLAN.md#phase-1--consistent-snapshots-under-concurrent-modification)
-> of the plan.
+> [!NOTE]
+> "Consistent" means *what was on disk at one instant*, not *what you meant*. If you are half-way
+> through saving a multi-file change, that half-saved state really existed and is a valid
+> snapshot. Detection relies on file change times (`ctime`). Writers that modify files through
+> shared memory maps, a single write that takes longer than the 50 ms racy window, network
+> filesystems and large clock steps are outside the guarantee. See
+> [How a snapshot stays consistent](#how-a-snapshot-stays-consistent) and
+> [Not guaranteed yet](#not-guaranteed-yet).
 
 ## What works today
 
@@ -23,7 +27,9 @@ dependency graph, and detect corruption in stored data. It does not build anythi
 | Config loader | [`config.rs`](crates/buildfence-core/src/config.rs) | Loads `buildfence.toml`: explicit source list and build targets; rejects unknown fields, invalid paths and names, undeclared sources, unknown deps, cycles |
 | Source paths | [`path.rs`](crates/buildfence-core/src/path.rs) | One canonical spelling per file: relative, `/`-separated, no `.`/`..`/empty components, no backslashes or control characters, `.buildfence/` reserved |
 | Source scanner | [`scanner.rs`](crates/buildfence-core/src/scanner.rs) | Resolves sources (must be regular files, not symlinks, inside the root even through symlinked directories) and computes streaming SHA-256 fingerprints |
-| Content-addressed store | [`store.rs`](crates/buildfence-core/src/store.rs) | Stores contents by SHA-256; single-pass hash-and-copy; atomic no-clobber publication; read-only objects; every read re-verifies |
+| Filesystem seam | [`fs.rs`](crates/buildfence-core/src/fs.rs) | `SourceFs` trait (`lstat`, `canonicalize`, `open` + `fstat`, clock, sleep) and the real `OsFs`; tests substitute an in-memory filesystem to script exact interleavings |
+| Consistent capture | [`capture.rs`](crates/buildfence-core/src/capture.rs) | Point-in-time capture: `fstat` before and after each read, a validation pass over all files, deferral of files changed too recently to trust their timestamps, bounded retries |
+| Content-addressed store | [`store.rs`](crates/buildfence-core/src/store.rs) | Stores contents by SHA-256; single-pass hash-and-copy into staging, published only after the capture checks pass; atomic no-clobber publication; read-only objects; every read re-verifies |
 | Snapshot manifest | [`manifest.rs`](crates/buildfence-core/src/manifest.rs) | Canonical JSON of project, sources (path, digest, size) and targets; snapshot id = SHA-256 of the manifest bytes; only canonical bytes decode |
 | Dependency graph | [`graph.rs`](crates/buildfence-core/src/graph.rs) | Validates targets, detects cycles (reported canonically, e.g. `a -> b -> a`), deterministic topological order, dependents; iterative, no recursion limits |
 | Snapshots | [`snapshot.rs`](crates/buildfence-core/src/snapshot.rs) | Create, load, verify, diff; full-store verification |
@@ -92,7 +98,7 @@ deps = ["greet"]
 - `project.sources` lists every input file explicitly. There are no globs, so the input set is
   exact and a missing file is always an error.
 - Each target lists the declared sources it reads and the targets it depends on. Targets have no
-  commands yet; milestone 1 records and validates the graph only.
+  commands yet; the graph is recorded and validated only (execution starts in phase 2).
 - Names (project and targets) match `[A-Za-z0-9_][A-Za-z0-9_.-]*`, up to 128 bytes.
 - Order never matters: sources, targets, a target's sources and deps can be listed in any order
   and produce the same snapshot.
@@ -105,8 +111,8 @@ Global options: `-C, --project-dir DIR` (default `.`), `--config FILE` (default
 | Command | Purpose |
 |---|---|
 | `buildfence check` | Validate the config and check every declared source exists |
-| `buildfence scan [--json]` | SHA-256 of every source (`sha256sum` format), without storing |
-| `buildfence snapshot create [--json]` | Store all sources and record a manifest; prints the snapshot id |
+| `buildfence scan [--json]` | SHA-256 of every source (`sha256sum` format), without storing and without consistency checks |
+| `buildfence snapshot create [--json]` | Capture all sources consistently, store them and record a manifest; prints the snapshot id and how the capture went (rounds, re-reads, waits) |
 | `buildfence snapshot list [--json]` | List stored snapshots |
 | `buildfence snapshot show ID [--json]` | Show a manifest; `--json` prints the exact stored bytes |
 | `buildfence snapshot verify ID` | Re-hash every object the snapshot references |
@@ -117,7 +123,9 @@ Global options: `-C, --project-dir DIR` (default `.`), `--config FILE` (default
 `ID` is a full snapshot id or a unique prefix of at least 4 hex characters.
 
 Exit codes: `0` success, `1` error (invalid config, missing source, I/O failure, unknown
-snapshot), `2` usage error, `3` integrity failure (stored data missing or not matching its hash).
+snapshot), `2` usage error, `3` integrity failure (stored data missing or not matching its hash),
+`4` sources kept changing during `snapshot create` (nothing was recorded; retrying later can
+succeed).
 
 ## On-disk formats
 
@@ -150,8 +158,31 @@ data:
 
 (Shown compacted here; the stored form puts each field on its own line.)
 
-## Guarantees in milestone 1
+## How a snapshot stays consistent
 
+1. Each source is `lstat`ed. If its change time (`ctime`) is within the *racy window* of now (50 ms,
+   or 2.1 s on filesystems with whole-second timestamps), the file is deferred: a same-size rewrite
+   in the same timestamp tick would leave its status unchanged, so the status cannot be trusted
+   yet. `ctime` is used rather than `mtime` because programs can set `mtime` but not `ctime`.
+2. The file is opened and `fstat`ed; the result must equal the `lstat` (same inode, size, times,
+   mode), so the path still names the file that was checked. Its contents are hashed into a
+   staging file, then it is `fstat`ed again. Only if nothing changed is the object published;
+   otherwise the staged bytes, possibly torn, are discarded and the file is retried.
+3. After all files are read, a validation pass `lstat`s every path again (through symlinked
+   directories). Each file was unchanged from its read to its validation, and every read precedes
+   every validation, so there is an instant at which all files had their captured content.
+4. Changed or deferred files are retried, up to 10 rounds with backoff (10–200 ms). If sources
+   keep changing, creation fails with exit code 4 and records no manifest.
+
+The full argument and its assumptions are in [`capture.rs`](crates/buildfence-core/src/capture.rs).
+On an unchanged tree a snapshot takes one round; a file saved in the last 50 ms delays it by up to
+50 ms.
+
+## Guarantees
+
+- **Snapshots are point-in-time consistent** (phase 1). A successful snapshot records, for every
+  source, the content it had at one common instant during the capture; torn reads and mixes of
+  files from different moments are never recorded. Otherwise creation fails with exit code 4.
 - **Fingerprints depend only on content.** Path, location of the project, timestamps and
   permissions do not affect them.
 - **Snapshots are deterministic.** Same declared inputs give byte-identical manifests and the
@@ -165,17 +196,29 @@ data:
   non-canonical manifests, and stray files.
 - **Invalid input is rejected before anything is written.** All sources are resolved before the
   first object is stored.
+- **A source swapped for a symlink mid-capture is detected.** It is reported as a symlink, and the
+  file it points to is never read.
 
 ## Not guaranteed yet
 
-- **Atomic snapshots under concurrent source modification** (see the warning above).
+- **Semantic consistency.** A snapshot is a real on-disk state, which can be the middle of a
+  multi-file save. (A quiescence option is planned; see PLAN, phase 1.)
+- **Writers outside the capture's assumptions.** Writes through a shared memory map (`mmap`)
+  update `ctime` late and are not detected. A single in-place `write` call that lasts longer than
+  the racy window can be observed half done. Network filesystems (timestamps from another clock)
+  are not supported. A clock stepped far backwards makes files look recently changed, so creation
+  fails as unstable rather than recording a mix.
+- **Consistent `scan`.** `buildfence scan` reads without any checks; only `snapshot create` is
+  consistent.
 - **Crash durability.** No `fsync` of files or directories; after a power loss an object could be
   damaged. Damage is detected by verification, not prevented.
 - **Self-healing.** `snapshot create` trusts an object that already exists; it does not re-read
   it. A damaged object stays damaged (and detectable) until a repair command exists.
-- **Cleanup.** No garbage collection; temporary files from a crashed process stay in `tmp/`.
-- **TOCTOU-safe resolution.** A source swapped for a symlink between the check and the read is
-  not detected.
+- **Cleanup.** No garbage collection; temporary files from a crashed process stay in `tmp/`. A read
+  that is later found stale leaves its object in the store unreferenced (harmless: it is content
+  that really existed).
+- **FIFOs.** A source replaced by a named pipe between the check and the open makes
+  `snapshot create` wait until something writes to the pipe.
 - **Case or Unicode aliases.** `src/A.c` and `src/a.c` on a case-insensitive filesystem are
   treated as two sources.
 
@@ -193,9 +236,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-96 tests: unit tests inside each module, integration tests in
+123 tests: unit tests inside each module, integration tests in
 [`crates/buildfence-core/tests/`](crates/buildfence-core/tests), and end-to-end CLI tests in
-[`crates/buildfence-cli/tests/cli.rs`](crates/buildfence-cli/tests/cli.rs).
+[`crates/buildfence-cli/tests/cli.rs`](crates/buildfence-cli/tests/cli.rs). The real-filesystem
+stress tests run 1.5 s per writer; set `BUILDFENCE_STRESS_SECS` to run them longer.
 
 | Required property | Main tests |
 |---|---|
@@ -206,6 +250,7 @@ cargo fmt --all -- --check
 | Dependency cycles are detected | `graph::tests::detects_*`, `graph::tests::random_dags_are_ordered_and_back_edges_are_cycles`, `config::tests::rejects_dependency_cycles`, `dependency_cycle_is_reported` |
 | Corrupted stored objects are detected | `every_kind_of_object_corruption_is_detected`, `deleted_object_is_reported_missing`, `corrupted_manifest_is_detected`, `non_canonical_manifest_is_rejected_even_under_its_own_hash`, `corruption_is_reported_with_exit_code_3` |
 | Repeated snapshot creation does not corrupt existing objects | `repeated_snapshot_creation_leaves_existing_objects_untouched` (bytes, mtime and inode unchanged), `new_snapshot_after_an_edit_preserves_the_old_snapshot`, `concurrent_snapshot_creation_does_not_corrupt_the_store`, `re_snapshotting_does_not_mask_existing_corruption` |
+| Snapshots are point in time under concurrent modification (phase 1) | [`concurrent_modification.rs`](crates/buildfence-core/tests/concurrent_modification.rs): scripted interleavings on an in-memory filesystem with a virtual clock (write during a read, after a read, before validation; rename replacement; symlink swap; same-tick rewrite; deletion; endless writer), each result checked by an oracle against the write history; `random_interleavings_never_produce_a_mixed_snapshot` (500 seeded cases). [`real_filesystem.rs`](crates/buildfence-core/tests/real_filesystem.rs): stress tests with atomic-rename and in-place writers, `freshly_written_file_is_deferred_until_its_change_time_is_old_enough`, `retargeting_a_symlinked_directory_mid_capture_does_not_mix_trees`. CLI: `sources_that_keep_changing_fail_with_exit_code_4_and_record_nothing` |
 
 ## Repository layout
 

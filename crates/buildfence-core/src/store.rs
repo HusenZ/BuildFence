@@ -138,6 +138,29 @@ pub struct PutOutcome {
     pub newly_stored: bool,
 }
 
+/// Content read into the store's staging area but not yet published.
+///
+/// Dropping it deletes the staging file, so content that turns out to be untrustworthy (for
+/// example a file that changed while it was being read) never becomes an object.
+#[derive(Debug)]
+pub struct StagedObject {
+    digest: Digest,
+    size: u64,
+    tmp: NamedTempFile,
+}
+
+impl StagedObject {
+    /// Digest of the staged content.
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// Size of the staged content in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
 /// An object whose contents do not match its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorruptObject {
@@ -279,32 +302,50 @@ impl ObjectStore {
         })
     }
 
-    /// Stores the contents of a file.
+    /// Stores the contents of a file, with no check that it stayed unchanged while being read.
     ///
-    /// The file is read once: each chunk is hashed and written to a temporary file, so the stored
-    /// bytes are exactly the bytes the digest was computed from, even if the file is modified
-    /// while it is being read. (In that case the stored content may be a mix of old and new
-    /// data; detecting that is out of scope for milestone 1.)
+    /// The stored bytes are exactly the hashed bytes, but if the file was modified during the
+    /// read they may be a mix of old and new data. Snapshot capture uses [`ObjectStore::stage`]
+    /// and only commits once it has checked the file did not change.
     pub fn ingest_file(&self, path: &Path) -> Result<PutOutcome, StoreError> {
-        let read_err = |source| StoreError::ReadSource {
+        let src = File::open(path).map_err(|source| StoreError::ReadSource {
             path: path.to_path_buf(),
             source,
-        };
-        let mut src = File::open(path).map_err(read_err)?;
+        })?;
+        let staged = self.stage(src, path)?;
+        self.commit(staged)
+    }
+
+    /// Reads everything from `reader` into a staging file, hashing it on the way. Nothing is
+    /// visible in the store until [`ObjectStore::commit`]; dropping the result discards it.
+    ///
+    /// `origin` is only used in error messages.
+    pub fn stage(&self, mut reader: impl Read, origin: &Path) -> Result<StagedObject, StoreError> {
         let mut tmp = self.temp_file()?;
         let mut hasher = CountingHasher::new();
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         loop {
-            let n = match src.read(&mut buf) {
+            let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(read_err(e)),
+                Err(source) => {
+                    return Err(StoreError::ReadSource {
+                        path: origin.to_path_buf(),
+                        source,
+                    });
+                }
             };
             hasher.update(&buf[..n]);
             tmp.write_all(&buf[..n]).map_err(io_err(tmp.path()))?;
         }
         let (digest, size) = hasher.finish();
+        Ok(StagedObject { digest, size, tmp })
+    }
+
+    /// Publishes staged content under its digest (no-clobber, like every other write).
+    pub fn commit(&self, staged: StagedObject) -> Result<PutOutcome, StoreError> {
+        let StagedObject { digest, size, tmp } = staged;
         let newly_stored = self.publish(tmp, &self.object_path(&digest))?;
         Ok(PutOutcome {
             digest,
@@ -582,6 +623,25 @@ mod tests {
         assert!(fs::metadata(&path).unwrap().permissions().readonly());
         let hex = first.digest.to_hex();
         assert!(path.ends_with(Path::new(&hex[..2]).join(&hex)));
+    }
+
+    #[test]
+    fn staged_content_is_invisible_until_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::init(dir.path()).unwrap();
+        let staged = store.stage(&b"staged"[..], Path::new("mem")).unwrap();
+        let digest = staged.digest();
+        assert_eq!(staged.size(), 6);
+        assert!(!store.contains(&digest));
+        drop(staged);
+        assert!(!store.contains(&digest), "dropped staging must not publish");
+        assert_eq!(fs::read_dir(dir.path().join(TMP_DIR)).unwrap().count(), 0);
+
+        let staged = store.stage(&b"staged"[..], Path::new("mem")).unwrap();
+        let outcome = store.commit(staged).unwrap();
+        assert_eq!(outcome.digest, digest);
+        assert!(outcome.newly_stored);
+        assert_eq!(store.read_object(&digest).unwrap(), b"staged");
     }
 
     #[test]
