@@ -107,7 +107,7 @@ impl<'de> Deserialize<'de> for TargetName {
 
 /// A build target: the sources it reads and the targets it depends on.
 ///
-/// Milestone 1 records targets and validates their graph; it does not execute them.
+/// Targets are recorded and their graph validated; nothing executes them yet (phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetSpec {

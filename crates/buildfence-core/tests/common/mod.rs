@@ -1,5 +1,8 @@
-//! Shared helpers for integration tests: temporary projects on disk.
+//! Shared helpers for integration tests: temporary projects on disk, and an in-memory
+//! filesystem for deterministic capture tests.
 #![allow(dead_code)]
+
+pub mod memfs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
