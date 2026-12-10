@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# BuildFence stores created by running the CLI (e.g. examples/hello/.buildfence)
+.buildfence/
+
+# OS and editor files
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

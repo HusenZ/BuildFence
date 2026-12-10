@@ -1,0 +1,24 @@
+# Example BuildFence project. Milestone 1 snapshots these sources and validates the
+# target graph; it does not compile anything yet.
+
+[project]
+name = "hello"
+sources = [
+    "include/greet.h",
+    "src/greet.c",
+    "src/main.c",
+    "README.txt",
+]
+
+[[target]]
+name = "greet"
+sources = ["src/greet.c", "include/greet.h"]
+
+[[target]]
+name = "app"
+sources = ["src/main.c", "include/greet.h"]
+deps = ["greet"]
+
+[[target]]
+name = "docs"
+sources = ["README.txt"]
